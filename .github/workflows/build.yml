@@ -1,0 +1,359 @@
+name: build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+# A newer push to a branch or pull request ends its older run. On main and tags each run is a group of its own, so none is
+# ever ended for a newer one, also not while it waits to start.
+concurrency:
+  group: build-${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') && github.run_id || github.ref }}
+  cancel-in-progress: true
+# In a pwsh step with several commands only the last one's exit code counts. $PSNativeCommandUseErrorActionPreference = $true
+# on its first line makes each of them stop the step.
+jobs:
+  # installer/install.sh against made-up Wine and Proton prefixes (Steam, Lutris, Heroic, Bottles, umu) and a WinMac
+  # folder, on Linux and on macOS (no sha256sum there)
+  linux-installer:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tests/installtest.sh
+  # Wine on macOS doesn't fill gs:[0x20], which the GetCurrentFiber macro reads, so src reads the fiber through the
+  # TEB (core.cpp's currentFiber, #89). A direct call of the macro in src fails the build.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: no GetCurrentFiber in src
+        run: |
+          if grep -rnE 'GetCurrentFiber[[:space:]]*\(' src; then
+            echo "Read the fiber with currentFiber() in src/core.cpp, not GetCurrentFiber (#89)."
+            exit 1
+          fi
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0  # every commit and the release tags: tools/doccheck.py checks the Newer than versions against them
+      # A step with background: true runs beside the steps after it, and the job fails at its wait step when it failed.
+      # VISE's core, for earlyhost below. VISE (MIT) is built here from its source at a fixed commit (its overlay fetches
+      # Dear ImGui's source, pinned by SHA-256); no VISE binary is downloaded. In build/, which doccheck leaves out.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: letilav0/VISE
+          ref: 9fea479fcf67e9f4b1d04b67640e50acb59873b8
+          path: build/vise-src
+      - name: VISE core
+        id: vise
+        background: true
+        env:
+          CL: /MP
+        run: |
+          cmake -S build\vise-src -B build\vise-src\build -G "Visual Studio 17 2022" -A x64 -DVISE_BUILD_ADAPTERS=ON -DVISE_BUILD_MENU_PLUGIN=OFF
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build\vise-src\build --config Release --target vise_core_dll
+      # Zig 0.17.1 (its zip checked against ziglang.org's SHA-256), for the Zig example below
+      - name: Zig
+        id: zig
+        background: true
+        run: |
+          Invoke-WebRequest https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -OutFile zig.zip
+          if ((Get-FileHash zig.zip -Algorithm SHA256).Hash -ne 'B03F477A1943673E02ACA0F570E8030DFFD536CE1F45CBC4D3326EC31159562E') { throw 'zig.zip: wrong SHA-256' }
+          Expand-Archive zig.zip -DestinationPath $env:RUNNER_TEMP
+      - name: Configure
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      # The two slowest tests, beside the ones after them. Both work in temp folders of their own.
+      - name: live selftest
+        id: live
+        background: true
+        run: python tools/live.py selftest
+      # The installer as install.bat runs it (Windows PowerShell 5.1), on made-up mods folders with stand-in DLLs.
+      - name: installtest
+        id: installtest
+        background: true
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\installtest.ps1 build\Release
+      # The tests that need no game: console parser, tracer and fault cutoff; hot reload; the overlay's drawing.
+      - name: selftest
+        run: build\Release\selftest.exe
+      # The new-build report on an exe that isn't the game: it says so and exits 0.
+      - name: build report
+        run: |
+          $r = build\Release\selftest.exe --report C:\Windows\System32\notepad.exe data\natives-1794606036.json
+          if ($LASTEXITCODE -ne 0 -or -not ($r -match 'not a build ViceHook knows') -or -not ($r -match 'not found: 6829')) { $r; exit 1 }
+      - name: reloadtest
+        run: build\Release\reloadtest.exe build\Release\testplugin.asi
+      - name: moduletest
+        run: build\Release\moduletest.exe build\extra-modules\ViceHookModuleTest
+      - name: coroqtest
+        run: build\Release\coroqtest.exe build\Release\ViceHook.dll
+      - name: kelvaroqtest
+        run: build\Release\kelvaroqtest.exe build\Release\ViceHookKelvaroq.dll build\Release\ViceHook.dll
+      - name: visetest
+        run: build\Release\visetest.exe build\Release\visestub.asi
+      - name: shvitest
+        run: build\Release\shvitest.exe build\Release\shvistub.asi
+      - name: presenttest
+        run: build\Release\presenttest.exe
+      - name: hidpadtest
+        run: build\Release\hidpadtest.exe
+      - name: loadergen selftest
+        run: python tools/loadergen.py selftest
+      - name: shotcheck selftest
+        run: python tools/shotcheck.py selftest
+      - name: runsummary selftest
+        run: python tools/runsummary.py selftest
+      - name: mcp selftest
+        run: python tools/mcp.py selftest
+      - name: jobcheck selftest
+        run: python tools/jobcheck.py selftest
+      - name: pausesave selftest
+        run: python tests/pausesave.py selftest
+      - name: results selftest
+        run: python tools/results.py selftest
+      - name: status selftest
+        run: python tools/status.py selftest
+      - name: previews selftest
+        run: python tools/previews.py selftest
+      - name: cliplist selftest
+        run: python tools/cliplist.py selftest
+      # The site's API reference: every export and every vh function has a page with a description.
+      - name: apidocs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/apidocs.py selftest
+          python tools/apidocs.py check
+      # The wiki (docs/wiki): every page is listed and every link works, and each export and vh function is on a page.
+      - name: wiki
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/wiki.py selftest
+          python tools/wiki.py check
+      # The docs against the code: each Lua function, event, ini key and console command has a doc entry. With the release
+      # tags in the checkout it also checks the "Since X" of each Lua row.
+      - name: doccheck
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/doccheck.py selftest
+          python tools/doccheck.py
+      - name: overlaytest
+        run: build\Release\overlaytest.exe assets\social-preview.png overlay.png
+      # The crash report: a child process dies in testplugin.asi and ViceHook-crash.txt names it.
+      - name: crashtest
+        run: build\Release\crashtest.exe build\Release\testplugin.asi
+      - name: culprittest
+        run: build\Release\culprittest.exe
+      - name: dirtytest
+        run: build\Release\dirtytest.exe
+      - name: bonetest
+        run: build\Release\bonetest.exe
+      - name: animtest
+        run: build\Release\animtest.exe C:\Windows\Fonts\georgia.ttf
+      - name: atlastest
+        run: build\Release\atlastest.exe
+      - name: settingstest
+        run: build\Release\settingstest.exe
+      - name: picturetest
+        run: build\Release\picturetest.exe
+      # The vicerpf mod exports against a stand-in vicerpf.exe: arguments, the loader, exit codes, order, refusals
+      - name: rpfmodtest
+        run: build\Release\rpfmodtest.exe build\Release\fakevicerpf.exe
+      - name: catalogtest
+        run: build\Release\catalogtest.exe build\Release\fakevicerpf.exe
+      # The start-up copy of the saves, on made-up folders in temp: tests/savebackuptest.cpp
+      - name: savebackuptest
+        run: build\Release\savebackuptest.exe
+      # glbthumb (thumbGet's drawing) on a .glb made in the test: tests/thumbtest.cpp
+      - name: thumbtest
+        run: build\Release\thumbtest.exe
+      # The optional loader (xinput1_4.dll) under a host that imports it: XInput passed on, the system's ordinals,
+      # ViceHook.dll loaded from mods, nothing with none; and it is not in build\Release.
+      - name: loadertest
+        run: build\Release\loadertest.exe build\loader\Release\xinput1_4.dll build\Release\fakehook_lean.dll
+      # ViceHook loaded before the game, as under VODKA and larp: it scans the layer's exe, waits, then gets a made-up
+      # game image. It must still run, log and leave no crash file. 0.26.0 crashed there (#87), so it must fail on it.
+      - name: earlyhost
+        run: build\Release\earlyhost.exe build\Release\ViceHook.dll
+      - name: earlyhost on 0.26.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: pwsh -NoProfile -File tests\earlyold.ps1 0.26.0 build\Release\earlyhost.exe
+      # The same with VISE's core (built above) beside ViceHook and loaded first, as VISE's loader does.
+      - name: wait for VISE core
+        wait: vise
+      - name: earlyhost beside VISE
+        run: |
+          $core = Get-ChildItem build\vise-src\build -Recurse -Filter vise_core.dll | Select-Object -First 1
+          if (-not $core) { throw "vise_core.dll was not built" }
+          build\Release\earlyhost.exe build\Release\ViceHook.dll $core.FullName
+      # tools/release.ps1 with stand-ins for git and gh: Run passes flags on; -Publish and -Finish stop on their checks.
+      - name: releasetest
+        run: pwsh -NoProfile -File tests\releasetest.ps1
+      # Lua mods: the plugin (load, reload, a failing mod, the sandbox), then the template's and Garage's own tests.
+      - name: luatest
+        run: build\Release\luatest.exe
+      - name: luautest
+        run: build\Release\luautest.exe
+      - name: template-lua tests
+        working-directory: template-lua
+        run: ..\build\Release\lua.exe tools/test.lua
+      - name: Garage tests
+        working-directory: examples/garage
+        run: ..\..\build\Release\lua.exe tools/test.lua
+      - name: built-in time mod tests
+        working-directory: menu/mods/time
+        run: ..\..\..\build\Release\lua.exe test.lua
+      # Every examples/<name>/test.lua, so a new example needs no step here. ports has its own step, after its build.
+      - name: example tests
+        run: |
+          $bad = @()
+          foreach ($t in Get-ChildItem examples\*\test.lua | Where-Object { $_.Directory.Name -ne 'ports' }) {
+            "::group::$($t.Directory.Name)"
+            Push-Location $t.Directory
+            ..\..\build\Release\lua.exe test.lua
+            if ($LASTEXITCODE) { $bad += $t.Directory.Name }
+            Pop-Location
+            '::endgroup::'
+          }
+          if ($bad) { throw "failed: $($bad -join ', ')" }
+      # Every recipe in docs/cookbook.md, run in the stand-in game.
+      - name: cookbook recipes
+        run: build\Release\lua.exe tools\cookbook-test.lua
+      # ViceModSdk.asi (gta6-mod-sdk's mods) on a stand-in ViceHook.dll: the ABI, the F5 panel, a faulting mod, a reload.
+      - name: modsdktest
+        run: build\Release\modsdktest.exe
+      # ViceHook.NET.asi on the same stand-in, with the runner's .NET 8: scripts compile, tick and call natives, a compile
+      # error names its file and line, a changed file starts again.
+      - name: nettest
+        run: build\Release\nettest.exe
+      # Rust: the crate's generated layers are current (tools/rustsys.py), its tests pass, and the template builds.
+      - name: Rust crate and template
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/rustsys.py
+          git diff --exit-code -- sdk/rust/vicehook/src
+          cargo test --manifest-path sdk/rust/vicehook/Cargo.toml
+          # the template gets the crate from GitHub; here it builds against this commit's crate
+          cargo build --release --manifest-path template-rust/Cargo.toml --config 'patch."https://github.com/0x000NULL/vicehook".vicehook.path="sdk/rust/vicehook"'
+      # main.h through Zig's translate-c, and the example builds.
+      - name: wait for Zig
+        wait: zig
+      - name: Zig example
+        shell: pwsh
+        run: |
+          $zig = "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1\zig.exe"
+          & $zig translate-c -target x86_64-windows-gnu -lc sdk/inc/main.h | Set-Content -Encoding utf8 examples/zig/main.zig
+          & $zig build-lib -dynamic -O ReleaseSafe -target x86_64-windows-gnu -lc -L build/Release -lViceHook examples/zig/spawn-car.zig --name spawn-car-zig
+          if ($LASTEXITCODE) { throw "zig build-lib failed ($LASTEXITCODE)" }
+      # ViceJS.asi (JavaScript) on the same stand-in, and the TypeScript example against the generated types: they are
+      # current (tools/jsnatives.py) and spawn-car.js is what tsc makes of spawn-car.ts.
+      # The VS Code extension (vscode/): its native list is current, its parts pass against a stand-in pipe, and it packs
+      - name: VS Code extension
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/vscodenatives.py check
+          node vscode/test/test.js
+          python tools/vsix.py build/vicehook-dev.vsix 0.0.0
+      # tools/vh.ps1 (E5): a new mod of each kind goes to an installed mod in a stand-in mods folder
+      - name: vh new, test, package, deploy
+        shell: pwsh
+        run: ./tests/vhcli.ps1 -Lua build\Release\lua.exe
+      # The staged release on a stand-in PC with no Lua on PATH (B75): vh new, test and deploy work, and each error says what to do
+      - name: vh from the unzipped release
+        shell: pwsh
+        run: ./tests/vhzip.ps1
+      # The script that makes an example's game files, on a stand-in PC with vicerpf where the installer puts it
+      - name: make-files.ps1 for a new player
+        shell: pwsh
+        run: ./tests/makefiles.ps1
+      - name: jstest
+        run: build\Release\jstest.exe
+      - name: TypeScript types and example
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/jsnatives.py
+          npx -y -p typescript@5.9.3 tsc -p examples/js
+          git diff --exit-code -- js/types/vh.d.ts examples/js/spawn-car.js
+      # ViceMenu under an older ViceHook.dll or another project's build: it loads, and says what that DLL lacks.
+      - name: oldhost
+        run: build\Release\oldhost.exe
+      # The reverse: plugins built against 0.1.0's and 0.6.0's SDK load on this ViceHook.dll and their calls answer.
+      - name: oldpluginhost
+        run: build\Release\oldpluginhost.exe
+      # The C++ plugin template builds on its own, against its own copy of the SDK, and passes its test in vhsim, the
+      # plugin simulator; then the same test on the simulator built from this commit (sdk/sim), whose generated files
+      # are current (tools/simgen.py).
+      - name: template builds and passes in the simulator
+        working-directory: template
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release
+          foreach ($sim in 'build\vhsim\vhsim.exe', '..\build\vhsim\vhsim.exe') {
+            & $sim build\Release\MyPlugin.asi --result PLAYER_PED_ID=7 --result GET_ENTITY_MAX_HEALTH=200 --select "My plugin/Heal me" --expect "native ENTITY::SET_ENTITY_HEALTH(7, 0, 200," --expect "toast: My plugin: healed"
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          python ..\tools\simgen.py check
+      # The phone app example's plugin builds against the template's SDK.
+      - name: phone app example builds
+        working-directory: examples/phone-app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release
+      # The porting guides' worked ports (docs/porting): the VISE and ScriptHook VI plugins as written and their
+      # ViceHook ports build, and the Luau script's Lua port passes its test.
+      - name: porting examples build
+        working-directory: examples/ports
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          cmake --build build --config Release
+      - name: porting example tests
+        working-directory: examples/ports
+        run: ..\..\build\Release\lua.exe test.lua
+      - name: zh-CN table covers every menu text
+        run: python tools/langcheck.py
+      # The interface promise: every export in sdk/abi/exports.txt is still in main.h, unchanged, and in the DLL.
+      # vicehook-bundle.json (tools/release.ps1 writes one for each release): check finds a changed zip or file
+      - name: bundle selftest
+        run: python tools/bundle.py selftest
+      - name: abi check
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools/abi.py selftest
+          python tools/gen_natives.py selftest
+          python tools/nativenames.py selftest
+          python tools/nativenames.py check
+          python tools/abi.py check build\Release\ViceHook.dll
+      # Copies and generated files are current, and the changelog entries in changes/ are well formed. A step each: a step with
+      # several commands only fails on its last one.
+      - name: sync selftest
+        run: python tools/sync.py selftest
+      - name: sync check
+        run: python tools/sync.py check
+      - name: changes selftest
+        run: python tools/changes.py selftest
+      - name: changes check
+        run: python tools/changes.py check
+      - name: wait for live selftest and installtest
+        wait: [live, installtest]
+  # The test-mod action (.github/actions/test-mod) on Linux, as a mod's own repository would use it: on a new Lua mod
+  mod-action:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: vh new lua
+        shell: pwsh
+        run: ./tools/vh.ps1 new lua 'Action Mod' -Dir $env:RUNNER_TEMP
+      - uses: ./.github/actions/test-mod
+        with:
+          path: ${{ runner.temp }}/action-mod
